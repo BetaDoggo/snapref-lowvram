@@ -1,5 +1,10 @@
 """SnapRef: ComfyUI node for the SnapRef reference adapter for Anima (asymmetric attention + cached reference K/V).
 
+Modified for SwarmUI-SnapRef:
+  * SnapRef (Advanced) takes image_4 / image_5 and weight_4 / weight_5 (inputs at the end, after two_characters), so
+    up to five references can be connected, as the simple node allows with its picture slots.
+Otherwise unchanged from ArcAnima/SnapRef, comfyui_nodes/snapref at commit 9a4dbf2.
+
 The reference runs once per sampling run through its own stream (sigma 0, its own LoRA, RoPE frame t = ref_t,
 centred on the target) and every block's self-attention K/V are kept. Each target forward then prepends those
 K/V in self-attention, with the target LoRA, inside ComfyUI's own blocks, so any sampler / scheduler works.
@@ -1092,6 +1097,11 @@ class SnapRef:
                                               "Ignored when ref_in_uncond or ref_guidance_on is on"}),
             # last on purpose: a new input before the others would shift the saved values of older workflows
             "two_characters": ("BOOLEAN", {"default": False, "tooltip": TWO_CHARACTERS_TIP}),
+            # SwarmUI-SnapRef: two more references, appended after two_characters so saved workflows keep their widget order
+            "image_4": ("IMAGE", {"tooltip": "a fourth reference of the same character (style: of the same artist)"}),
+            "image_5": ("IMAGE", {"tooltip": "a fifth reference of the same character (style: of the same artist)"}),
+            "weight_4": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05, "tooltip": "how much image_4 counts"}),
+            "weight_5": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05, "tooltip": "how much image_5 counts"}),
         }}
 
     RETURN_TYPES = ("MODEL",)
@@ -1101,7 +1111,7 @@ class SnapRef:
     def apply(self, model, clip, vae, image, adapter, mode, ref_in_uncond, ref_megapixels, strength=0.0, ref_caption="",
               ref_guidance_on=False, ref_guidance=4.5, correction="apg", ref_end=1.0, image_2=None, image_3=None,
               use_batch=False, multi_layout="separate", weight_1=1.0, weight_2=1.0, weight_3=1.0, fidelity=1.0,
-              two_characters=False):
+              two_characters=False, image_4=None, image_5=None, weight_4=1.0, weight_5=1.0):
         path = folder_paths.get_full_path_or_raise("loras", adapter)
         if path not in _adapters:
             _adapters[path] = _Adapter(path)
@@ -1116,7 +1126,8 @@ class SnapRef:
         dm = model.get_model_object("diffusion_model")
         _adapter_block_map(ad.block_indices, dm)
         _require_comfyui(dm)
-        refs, weights = _reference_images([image, image_2, image_3], use_batch, [weight_1, weight_2, weight_3])
+        refs, weights = _reference_images([image, image_2, image_3, image_4, image_5], use_batch,
+                                          [weight_1, weight_2, weight_3, weight_4, weight_5])
         if mode in DUO_MODES:
             check_duo(len(refs))
         if len(refs) > 1 and multi_layout == "stitch":
