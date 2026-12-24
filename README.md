@@ -81,6 +81,9 @@ files in `core/`:
 - `runtime.py`: `Reader.streamed()` asks ComfyUI whether the model is streamed. `encode`, `cache_for` and `Adapter.on` take the
   flag, and `RefCache.keys_values(i, device)` copies a block's keys and values to the device when the cache is on the CPU.
 
+Upstream's 4.1.0 (2026-12-23) adds independent character and style strengths. It changes no file in `core/`, so this change
+applies to it unchanged; this repository is still 4.0.1, the version that was tested.
+
 The same change is in the `comfy_node/snapref_moss` folder of the
 [SwarmUI-SnapRef](https://github.com/BetaDoggo/SwarmUI-SnapRef) extension, which bundles this node for SwarmUI.
 
