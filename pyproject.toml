@@ -1,0 +1,14 @@
+[project]
+name = "comfyui-snapref-moss"
+description = "Character, style and multi-character references for MOSS-Image in ComfyUI."
+version = "4.0.1"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+background = ["onnxruntime", "huggingface_hub"]
+
+[tool.comfy]
+DisplayName = "SnapRef Moss"
+requires-comfyui = ">=0.43.0"
