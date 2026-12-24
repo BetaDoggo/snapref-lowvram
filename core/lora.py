@@ -16,15 +16,21 @@ DRAW_TARGETS = ("q", "o")                                       # drawing side (
 
 
 class Delta:
-    """One increment on one device: A (rank, in), B (out, rank), in the dtype the model computes in."""
+    """One increment: A (rank, in), B (out, rank). On a device bank they are in the dtype the model computes in. On a
+    streaming bank they stay as stored, on the CPU, and every use copies them into that dtype on the tensor's device:
+    what ComfyUI does with the model's own weights when VRAM is short, and what this node does with them then."""
 
-    __slots__ = ("A", "B", "scale")
+    __slots__ = ("A", "B", "scale", "stream")
 
-    def __init__(self, A: torch.Tensor, B: torch.Tensor, scale: float):
-        self.A, self.B, self.scale = A, B, float(scale)
+    def __init__(self, A: torch.Tensor, B: torch.Tensor, scale: float, stream: bool = False):
+        self.A, self.B, self.scale, self.stream = A, B, float(scale), stream
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
-        h = F.linear(F.linear(x, self.A.to(x.dtype)), self.B.to(x.dtype))
+        if self.stream:
+            A, B = self.A.to(x.device, x.dtype), self.B.to(x.device, x.dtype)
+        else:
+            A, B = self.A.to(x.dtype), self.B.to(x.dtype)
+        h = F.linear(F.linear(x, A), B)
         return h if self.scale == 1.0 else h * self.scale
 
 
@@ -63,16 +69,21 @@ def add_delta(out: torch.Tensor, x: torch.Tensor, lora: Optional[Delta], rows=No
 
 
 class Bank:
-    """The increments of one side (reading or drawing) for every layer, on one device."""
+    """The increments of one side (reading or drawing) for every layer, on one device: either one copy in the compute
+    dtype, or (stream) as stored on the CPU, each layer's copied at use."""
 
-    def __init__(self, state: Dict[str, torch.Tensor], layers: int, targets, scale: float, device, dtype):
+    def __init__(self, state: Dict[str, torch.Tensor], layers: int, targets, scale: float, device, dtype, stream: bool = False):
         self.targets = tuple(targets)
+        self.stream = stream
         self.layers = []
         for i in range(layers):
             d = {}
             for t in self.targets:
                 A, B = state[f"layers.{i}.{t}.A"], state[f"layers.{i}.{t}.B"]
-                d[t] = Delta(A.to(device=device, dtype=dtype), B.to(device=device, dtype=dtype), scale)
+                if stream:
+                    d[t] = Delta(A, B, scale, stream=True)
+                else:
+                    d[t] = Delta(A.to(device=device, dtype=dtype), B.to(device=device, dtype=dtype), scale)
             self.layers.append(d)
 
     def layer(self, i: int) -> Dict[str, Delta]:

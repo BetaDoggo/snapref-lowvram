@@ -9,7 +9,9 @@ file is read, so nothing downstream knows about it and nothing gets faster or sl
 
 One Adapter object per file is shared by every node that names it, and it keeps ONE copy of its matrices on the
 compute device. A node run therefore allocates nothing on the GPU for the adapter: changing the picture, the
-strength or the prompt reuses what is there, and changing the adapter file replaces it."""
+strength or the prompt reuses what is there, and changing the adapter file replaces it. While ComfyUI streams the
+model's weights (low VRAM) the node asks for stream=True instead: nothing stays on the GPU, and each layer's
+matrices are copied when that layer runs."""
 from __future__ import annotations
 
 import hashlib
@@ -171,15 +173,17 @@ class Adapter:
         if self.role is not None and self.role.numel() != self.dim:
             raise AdapterError(f"{self.name}: role has {self.role.numel()} entries, expected {self.dim}")
 
-    def on(self, device, dtype):
-        """(read Bank, draw Bank, role or None) on the device, in the dtype the model computes in. One copy is kept."""
-        key = (str(device), dtype)
+    def on(self, device, dtype, stream: bool = False):
+        """(read Bank, draw Bank, role or None) on the device, in the dtype the model computes in. One copy is kept.
+        With stream the banks hold nothing on the device: a layer's matrices are copied when that layer runs, as ComfyUI
+        streams the model's own weights when VRAM is short, so they serve every dtype and only the role has a device."""
+        key = (str(device), "stream") if stream else (str(device), dtype)
         d = self._device
         if d is None or d[0] != key:
             self._device = None        # drop the old copy before the new one is allocated
             d = (key,
-                 L.Bank(self.read, self.layers, L.READ_TARGETS, self.scale, device, dtype),
-                 L.Bank(self.draw, self.layers, L.DRAW_TARGETS, self.scale, device, dtype),
+                 L.Bank(self.read, self.layers, L.READ_TARGETS, self.scale, device, dtype, stream),
+                 L.Bank(self.draw, self.layers, L.DRAW_TARGETS, self.scale, device, dtype, stream),
                  None if self.role is None else self.role.to(device))
             self._device = d
         return d[1], d[2], d[3]
@@ -195,7 +199,9 @@ class Adapter:
     @property
     def device_bytes(self) -> int:
         d = self._device
-        return 0 if d is None else d[1].nbytes + d[2].nbytes
+        if d is None or d[0][1] == "stream":
+            return 0                 # streamed banks keep their matrices on the CPU
+        return d[1].nbytes + d[2].nbytes
 
 
 def load(path: str) -> Adapter:

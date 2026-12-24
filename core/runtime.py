@@ -20,7 +20,9 @@ reading-side increments on and the adapter's role vector added to its time embed
 block are kept for the foreground tokens only.
 
 Caches (shared, one entry each, see Store): the adapter's matrices on the device and the references' K/V. They are
-keyed by content, so a node that runs again with the same pictures allocates and encodes nothing.
+keyed by content, so a node that runs again with the same pictures allocates and encodes nothing. While ComfyUI streams
+the model's weights to the device one module at a time (low VRAM: Reader.streamed), both stay on the CPU instead, and
+each block's share is copied when the block runs: ComfyUI has counted on the device for the module that runs next.
 
 ComfyUI is imported only by ComfyOps (lazily); TorchOps is a pure-torch stand-in for the CPU tests."""
 from __future__ import annotations
@@ -231,8 +233,13 @@ class RefCache:
             b[:, i] = rb.to(b.dtype)
         self.f_shift = f_shift
 
-    def keys_values(self, i: int):
-        return self.kv[:, i, 0], self.kv[:, i, 1]
+    def keys_values(self, i: int, device=None):
+        """The keys and values of block i: (R, D) each, a view. A cache that was built on the CPU (ComfyUI streams the
+        model) copies the block's two slices to the device here, for every block that reads them."""
+        k, v = self.kv[:, i, 0], self.kv[:, i, 1]
+        if device is not None and k.device != device:
+            k, v = k.to(device), v.to(device)
+        return k, v
 
     @property
     def nbytes(self) -> int:
@@ -416,7 +423,7 @@ def _read_forward(block, run, rows, x, mod, pe, to, mask):
     del y
     out = ops.attention(block, q, k, v, pe, to, mask=mask)                # the base attention, every row
     del q, k, v
-    k_r, v_r = run.cache.keys_values(i)
+    k_r, v_r = run.cache.keys_values(i, x.device)
     q_th = ops.norm_rope_q(block, q_t, pe[:, :HW]).transpose(1, 2)
     r = A.read_additive(q_th, _ref_heads(k_r, H, C.n), _ref_heads(v_r, H, C.n), run.lam[i], bias=run.bias)
     if row_scale is not None:                                             # the negative rows read a smaller share
@@ -426,7 +433,7 @@ def _read_forward(block, run, rows, x, mod, pe, to, mask):
     out = _add_rows(out, r, C, img)
     if run.style is not None:
         # Independently normalized reads. Each bank's output delta acts only on its own read.
-        sk, sv = run.style.cache.keys_values(i)
+        sk, sv = run.style.cache.keys_values(i, x.device)
         sq = ops.norm_rope_q(block, style_q, pe[:, :HW]).transpose(1, 2)
         sr = A.read_additive(sq, _ref_heads(sk, H, C.n), _ref_heads(sv, H, C.n),
                              run.style.lam[i], bias=run.style.bias)
@@ -569,8 +576,23 @@ class Reader:
         return torch.cat([torch.full((n,), math.log(r.weight), dtype=torch.float32)
                           for r, n in zip(self.refs, cache.sizes) if n > 0])
 
-    def encode(self, dm, device, dtype, transformer_options=None) -> RefCache:
-        read_bank, _draw, role = self.adapter.on(device, dtype)
+    def streamed(self) -> bool:
+        """Whether ComfyUI streams this model's weights to the device one module at a time: --novram, --lowvram, or a
+        model too large for the device. ComfyUI marks that on the model (model_lowvram) when it loads it. The node then
+        streams too: ComfyUI has counted on nearly all of the device for the module that runs next, so the adapter's
+        matrices and the references' keys and values stay on the CPU, and each block's share is copied when it runs."""
+        try:
+            import comfy.model_management as mm
+        except ImportError:          # imported outside ComfyUI (tests, tools)
+            return False
+        base = self._base() if self._base is not None else None
+        if base is not None:
+            return bool(getattr(base, "model_lowvram", False))
+        return mm.vram_state in (mm.VRAMState.LOW_VRAM, mm.VRAMState.NO_VRAM)
+
+    def encode(self, dm, device, dtype, transformer_options=None, stream: bool = False) -> RefCache:
+        """The references' keys and values: on the device, or (stream) on the CPU."""
+        read_bank, _draw, role = self.adapter.on(device, dtype, stream)
         to = {k: v for k, v in (transformer_options or {}).items() if k not in _DROP_FOR_ENCODE}
         to[ENC_KEY] = _Encode(read_bank, self._get_ops())
         hook = None
@@ -594,6 +616,8 @@ class Reader:
                     pe = dm.rope(0, 0, 0, device, {}, shapes)[:, j:]
                     encoder.rope = lambda *args, _pe=pe, **kwargs: _pe
                 part = encoder.preprocess_refs([r.latent.to(device=device, dtype=dtype)], to)     # (1, layers, 2, tokens, D)
+                if stream:
+                    part = part.to("cpu")      # ComfyUI's buffer for every token's keys and values leaves the device before the kept tokens are picked out
                 if r.keep is not None:       # post-RoPE keys: dropping tokens after the encoding is exact
                     part = part.index_select(3, r.keep.to(part.device))
                 parts.append(part)
@@ -603,36 +627,41 @@ class Reader:
         kv = parts[0] if len(parts) == 1 else torch.cat(parts, dim=3)
         heads = dm.layers[0].num_heads
         axes = tuple(getattr(dm, "rope_axes_dim", None) or [kv.shape[-1] // heads // 4] * 4)
+        if stream:
+            log.info("[SnapRef Moss] %s: ComfyUI streams this model's weights to the GPU, so this node streams too: its "
+                     "matrices and the keys and values of %d reference(s) (%.0f MB) stay on the CPU, and each block's share "
+                     "is copied when the block runs", self.adapter.name, len(self.refs), kv.numel() * kv.element_size() / 2 ** 20)
         return RefCache(kv, [p.shape[3] for p in parts], heads, axes)
 
-    def cache_for(self, dm, x, transformer_options=None) -> RefCache:
+    def cache_for(self, dm, x, transformer_options=None, stream: bool = False) -> RefCache:
         if self.style_reader is not None:
             other = self.style_reader
             key = ("dual", self.adapter.token, self.digest, other.adapter.token, other.digest,
-                   model_token(dm), self._weights_uuid(), str(x.device), x.dtype)
+                   model_token(dm), self._weights_uuid(), str(x.device), x.dtype, stream)
             pair = STORE.get(key)
             if pair is None:
                 STORE.clear()
-                pair = tuple(reader.encode(dm, x.device, x.dtype, transformer_options)
+                pair = tuple(reader.encode(dm, x.device, x.dtype, transformer_options, stream)
                              for reader in (self, other))
                 STORE.put(key, pair)
                 STORE.encodes += 2
                 self.stats["encodes"] += 2
             return pair
-        key = (self.adapter.token, self.digest, model_token(dm), self._weights_uuid(), str(x.device), x.dtype)
+        key = (self.adapter.token, self.digest, model_token(dm), self._weights_uuid(), str(x.device), x.dtype, stream)
         cache = STORE.get(key)
         if cache is None:
             STORE.clear()                      # the old K/V go before the new ones are allocated
             from . import adapter as AD
             AD.release_all(except_token=self.adapter.token)
             t0 = time.perf_counter()
-            cache = self.encode(dm, x.device, x.dtype, transformer_options)
+            cache = self.encode(dm, x.device, x.dtype, transformer_options, stream)
             STORE.put(key, cache)
             STORE.encodes += 1
             self.stats["encodes"] += 1
             self.stats["encode_s"] += time.perf_counter() - t0
-            log.info("[SnapRef Moss] %s: %d reference(s) encoded in %.2f s, %s keys, K/V %.0f MB", self.adapter.name,
-                     len(self.refs), time.perf_counter() - t0, "+".join(str(n) for n in cache.sizes), cache.nbytes / 2 ** 20)
+            log.info("[SnapRef Moss] %s: %d reference(s) encoded in %.2f s, %s keys, K/V %.0f MB%s", self.adapter.name,
+                     len(self.refs), time.perf_counter() - t0, "+".join(str(n) for n in cache.sizes), cache.nbytes / 2 ** 20,
+                     " on the CPU (ComfyUI streams the model)" if stream else "")
         return cache
 
     # -- ComfyUI hooks
@@ -648,20 +677,21 @@ class Reader:
                                "(an edit / reference conditioning). Use one or the other.")
         dm = executor.class_obj
         install(dm)
-        cache = self.cache_for(dm, x, transformer_options)
+        stream = self.streamed()
+        cache = self.cache_for(dm, x, transformer_options, stream)
         if self.style_reader is not None:
             cache, style_cache = cache
         if cache.total == 0:                   # no reference kept a key: nothing to read
             st["stock"] += 1
             return executor(x, timestep, context, transformer_options, **kwargs)
         cache.rotate_to(float(context.shape[1]))
-        _read, draw, _role = self.adapter.on(x.device, x.dtype)
+        _read, draw, _role = self.adapter.on(x.device, x.dtype, stream)
         run = _Run(self._get_ops(), cache, draw, self._lam_on(x.device), self._bias(cache), x.shape[-2] * x.shape[-1],
                    self.uncond_scale)
         if self.style_reader is not None:
             other = self.style_reader
             style_cache.rotate_to(float(context.shape[1]))
-            _, style_draw, _ = other.adapter.on(x.device, x.dtype)
+            _, style_draw, _ = other.adapter.on(x.device, x.dtype, stream)
             run.style = _Run(run.ops, style_cache, style_draw, other._lam_on(x.device),
                              other._bias(style_cache), run.hw, run.uncond_scale)
         st["read"] += 1
