@@ -3,6 +3,9 @@
 Modified for SwarmUI-SnapRef:
   * SnapRef (Advanced) takes image_4 / image_5 and weight_4 / weight_5 (inputs at the end, after two_characters), so
     up to five references can be connected, as the simple node allows with its picture slots.
+  * Low VRAM: while ComfyUI streams the model's weights to the GPU one module at a time (--novram, --lowvram, a
+    model too large for the card), this node streams too (_streaming): its LoRA weights and the references' K/V
+    stay on the CPU, and each block's share is copied up when the block runs. Nothing changes otherwise.
 Otherwise unchanged from ArcAnima/SnapRef, comfyui_nodes/snapref at commit 9a4dbf2.
 
 The reference runs once per sampling run through its own stream (sigma 0, its own LoRA, RoPE frame t = ref_t,
@@ -256,6 +259,32 @@ def _make_room(dm, device, nbytes: int) -> None:
         logging.debug("[SnapRef] make_room skipped: %s", e)
 
 
+def _streaming(dm) -> bool:
+    """Whether ComfyUI streams this model's weights to the device one module at a time: --novram, --lowvram, or a
+    model too large for the device. ComfyUI marks that on the model (model_lowvram) when it loads it. The node then
+    streams too: ComfyUI has counted on nearly all of the device for the module that runs next, so the LoRA weights
+    and the references' keys and values stay on the CPU, and each block's share is copied when it runs."""
+    try:
+        import comfy.model_management as mm
+    except ImportError:   # imported outside ComfyUI (tests, tools)
+        return False
+    for loaded in mm.current_loaded_models:
+        if _holds_model(loaded, dm):
+            return bool(getattr(loaded.model.model, "model_lowvram", False))
+    return mm.vram_state in (mm.VRAMState.LOW_VRAM, mm.VRAMState.NO_VRAM)
+
+
+def _stream_notice(adapter: _Adapter, kv) -> None:
+    """One line per sampling run: the node streams because ComfyUI does."""
+    if adapter.stream_notice:
+        return
+    adapter.stream_notice = True
+    size = sum(t.numel() * t.element_size() for item in kv for t in (item or ()))
+    logging.info("[SnapRef] ComfyUI streams this model's weights to the GPU (low VRAM), so SnapRef streams too: the LoRA "
+                 "weights and the keys and values of the reference (%.0f MB) stay on the CPU, and each block's share is "
+                 "copied when it runs", size / 2 ** 20)
+
+
 _hook_memory_release()
 
 
@@ -342,14 +371,21 @@ class _Adapter:
         self.hooked = weakref.WeakSet()   # diffusion models carrying our hooks (id() is reused after unload)
         self.cache: dict = {}   # reference K/V, most recently used last, at most two (a SPEED run uses two target sizes)
         self._cast: dict = {}   # (hooked module, stream or branch, device, dtype) -> (down, up), current sampling run only
+        # Set for a sampling run while ComfyUI streams the model's weights (_streaming): the LoRA copies are then not
+        # kept on the device, and the reference K/V wait on the CPU. stream_notice: the log line was written for this run.
+        self.stream_weights = False
+        self.stream_notice = False
 
     def cast(self, key, w, x):
         """down / up of one LoRA in x's device and dtype. The stored bf16 CPU matrices stay untouched, so a later
-        run in another dtype does not start from an fp16-rounded copy."""
+        run in another dtype does not start from an fp16-rounded copy. With stream_weights (ComfyUI streams the
+        model) nothing stays on the device: both are copied at every use, as ComfyUI does with the model's weights."""
         key = (*key, x.device, x.dtype)
         hit = self._cast.get(key)
         if hit is None:
-            hit = self._cast[key] = (w[0].to(x.device, x.dtype), w[1].to(x.device, x.dtype))
+            hit = (w[0].to(x.device, x.dtype), w[1].to(x.device, x.dtype))
+            if not self.stream_weights:
+                self._cast[key] = hit
         return hit
 
     def release_ref_cast(self) -> None:
@@ -364,6 +400,7 @@ class _Adapter:
         """End of a sampling run: drop the device copies of the LoRA weights and park the reference K/V on the CPU,
         so no VRAM outside ComfyUI's model management stays held during VAE decode or in workflows without SnapRef."""
         self._cast.clear()
+        self.stream_weights = self.stream_notice = False
         for key in self.cache:
             self.cache[key] = _move_kv(self.cache[key], torch.device("cpu"))
 
@@ -504,20 +541,22 @@ class _Adapter:
                 q, k, v = _attn.compute_qkv(x, context, rope_emb=rope_emb, transformer_options=transformer_options)
                 if "record" in state:
                     if _i >= state.get("record_from", 0):
-                        state["record"][_i] = (k, v)
+                        state["record"][_i] = ((k.to("cpu"), v.to("cpu")) if state.get("to_cpu") else (k, v))
                 elif state.get("rows") is not None:   # mixed batch: reference only for the rows in state["rows"]
-                    out = _rows_attention(q, k, v, state["cache"][_i], state["sizes"], state["biases"], state["rows"],
+                    ref = _block_kv(state["cache"][_i], q.device)
+                    out = _rows_attention(q, k, v, ref, state["sizes"], state["biases"], state["rows"],
                                           state.get("row_biases"), sel=state.get("rows_t"),
                                           row_biases_t=state.get("row_biases_t"))
                     if out is not None:
                         return _attn.output_dropout(_attn.output_proj(out))
-                    out = _weighted_attention(q, k, v, state["cache"][_i], state["sizes"], state["biases"])   # no fused kernel
+                    out = _weighted_attention(q, k, v, ref, state["sizes"], state["biases"])   # no fused kernel
                     return _attn.output_dropout(_attn.output_proj(out))
                 elif any(b != 0.0 for b in state.get("biases", ())):
-                    out = _weighted_attention(q, k, v, state["cache"][_i], state["sizes"], state["biases"])
+                    out = _weighted_attention(q, k, v, _block_kv(state["cache"][_i], q.device), state["sizes"],
+                                              state["biases"])
                     return _attn.output_dropout(_attn.output_proj(out))
                 else:
-                    k_r, v_r = state["cache"][_i]
+                    k_r, v_r = _block_kv(state["cache"][_i], q.device)
                     k = torch.cat([k_r.expand(k.shape[0], *k_r.shape[1:]).to(k.dtype), k], dim=1)
                     v = torch.cat([v_r.expand(v.shape[0], *v_r.shape[1:]).to(v.dtype), v], dim=1)
                 return _attn.compute_attention(q, k, v, transformer_options=transformer_options)
@@ -699,7 +738,8 @@ def _encode_reference(adapter: _Adapter, dm, ref, context, target_hw, mode: str,
     if adapter.mode_embed is not None and row in adapter.modes:
         t_emb = t_emb + adapter.mode_embed[adapter.modes.index(row)].to(t_emb)[None, None, :]
     record = [None] * len(dm.blocks)
-    _set_attn_state(dm, {"record": record, "record_from": record_from})
+    # to_cpu (ComfyUI streams the model): each block's K/V leave the device as they are made
+    _set_attn_state(dm, {"record": record, "record_from": record_from, "to_cpu": adapter.stream_weights})
     _STATE.update(_IDLE, adapter=adapter, stream="ref", branches=adapter.branches_for(mode))   # () for cs / char
     try:
         # as MiniTrainDIT.forward: fp32 residual stream under fp16 compute (fp16 overflows -> NaN K/V -> black image)
@@ -740,6 +780,15 @@ def _move_kv(entry, device):
             for item in kv], sizes
 
 
+def _block_kv(kv, device):
+    """One block's reference (k, v), on the device. While ComfyUI streams the model (_streaming) the cache waits on
+    the CPU, and the block's share is copied up here, for every block that reads it. None (a block that no picture
+    is read in, in Mix) stays None."""
+    if kv is None or kv[0].device == device:
+        return kv
+    return kv[0].to(device), kv[1].to(device)
+
+
 def _model_token(dm) -> str:
     """Cache key for this model object (id() is reused after unload)."""
     token = getattr(dm, "_snapref_token", None)
@@ -773,6 +822,10 @@ def _make_wrapper(adapter: _Adapter, ref_latents: list, ref_cond, mode: str, in_
         adapter.install(dm)
         options = kwargs.get("transformer_options", {})
         with _in_use():
+            # ComfyUI streams the model's weights (--novram, --lowvram, a model too large for the device): then
+            # nothing of this node stays on the GPU between two blocks (see _streaming)
+            stream = _streaming(dm)
+            adapter.stream_weights = stream
             key = (digest, _model_token(dm), tuple(x.shape[-2:]), x.dtype, x.device)
             store = adapter.cache   # ~0.9 GB of K/V per 1 MP reference (bf16); only the set in use stays on the GPU
             for other in [k for k in store if k != key]:
@@ -781,9 +834,10 @@ def _make_wrapper(adapter: _Adapter, ref_latents: list, ref_cond, mode: str, in_
                 else:
                     store[other] = _move_kv(store[other], torch.device("cpu"))
             if key in store:
-                store[key] = _move_kv(store.pop(key), x.device)
+                store[key] = _move_kv(store.pop(key), torch.device("cpu") if stream else x.device)
             else:
-                _make_room(dm, x.device, _estimate_kv_bytes(dm, ref_latents, x.dtype))
+                if not stream:   # streamed K/V take no room on the device between two blocks
+                    _make_room(dm, x.device, _estimate_kv_bytes(dm, ref_latents, x.dtype))
                 cross, meta = ref_cond
                 ids, tw = meta.get("t5xxl_ids"), meta.get("t5xxl_weights")
                 ctx = dm.preprocess_text_embeds(cross.to(x.device, x.dtype),
@@ -801,6 +855,8 @@ def _make_wrapper(adapter: _Adapter, ref_latents: list, ref_cond, mode: str, in_
                 while len(store) > 2:
                     del store[next(iter(store))]
             cache, sizes = store[key]
+            if stream:
+                _stream_notice(adapter, cache)
             flags = options.get("cond_or_uncond") or [0]
             if options.get(NO_REF_KEY):   # the extra reference-free call of ref_guidance
                 use = [False] * len(flags)

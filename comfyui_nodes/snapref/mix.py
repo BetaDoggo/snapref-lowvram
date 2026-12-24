@@ -57,8 +57,9 @@ def make_engine(core, rules, attention):
                 if state is None:
                     return _prev(x, context, rope_emb=rope_emb, transformer_options=transformer_options)
                 q, k, v = _attn.compute_qkv(x, context, rope_emb=rope_emb, transformer_options=transformer_options)
+                # while ComfyUI streams the model the K/V wait on the CPU: this block's share comes up here
                 return attention.read(
-                    q, k, v, state.kv[_i], state.classes, _i,
+                    q, k, v, core._block_kv(state.kv[_i], q.device), state.classes, _i,
                     plain=lambda a, b, c: _attn.compute_attention(a, b, c, transformer_options=transformer_options),
                     project=lambda out: _attn.output_dropout(_attn.output_proj(out)),
                     lse=core._lse_attention, masked=core._masked_attention, scope=class_scope)
@@ -80,8 +81,9 @@ def make_engine(core, rules, attention):
     def make_wrappers(ad, latents, cond, modes, weights, negative):
         key_digest = digest(latents, cond, modes)
 
-        def encode(dm, x):
-            core._make_room(dm, x.device, core._estimate_kv_bytes(dm, latents, x.dtype))
+        def encode(dm, x, stream: bool = False):
+            if not stream:   # streamed K/V take no room on the device between two blocks
+                core._make_room(dm, x.device, core._estimate_kv_bytes(dm, latents, x.dtype))
             cross, meta = cond
             ids, tw = meta.get("t5xxl_ids"), meta.get("t5xxl_weights")
             context = dm.preprocess_text_embeds(
@@ -107,7 +109,7 @@ def make_engine(core, rules, attention):
                 start += n
             return core._concat_kv(records), spans
 
-        def cached(dm, x):
+        def cached(dm, x, stream: bool = False):
             """The adapter's cross-run cache, shared with the single-mode nodes: content-keyed, parked on the CPU
             between runs (_Adapter.release), dropped when ComfyUI unloads."""
             key = (key_digest, core._model_token(dm), tuple(x.shape[-2:]), x.dtype, x.device)
@@ -118,9 +120,9 @@ def make_engine(core, rules, attention):
                 else:
                     store[other] = core._move_kv(store[other], torch.device("cpu"))
             if key in store:
-                store[key] = core._move_kv(store.pop(key), x.device)
+                store[key] = core._move_kv(store.pop(key), torch.device("cpu") if stream else x.device)
             else:
-                store[key] = encode(dm, x)
+                store[key] = encode(dm, x, stream)
                 while len(store) > 2:
                     del store[next(iter(store))]
             return store[key]
@@ -131,7 +133,11 @@ def make_engine(core, rules, attention):
             install(dm)
             options = kwargs.get("transformer_options", {})
             with core._in_use():
-                kv, spans = cached(dm, x)
+                stream = core._streaming(dm)   # ComfyUI streams the model: this node streams too (core._streaming)
+                ad.stream_weights = stream
+                kv, spans = cached(dm, x, stream)
+                if stream:
+                    core._stream_notice(ad, kv)
                 flags = options.get("cond_or_uncond") or [0]
                 planned = rules.row_classes(weights, flags, x.shape[0] // len(flags), negative, off=bool(options.get(core.NO_REF_KEY)))
                 firsts = [rules.first_block(mode, len(dm.blocks)) for mode in modes]
