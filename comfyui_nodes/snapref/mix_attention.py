@@ -6,6 +6,8 @@ and the rows are told apart inside the attention. torch only, the kernels are pa
   project(x)       that output projection alone, for a result computed here
   lse(q, k, v)     the fused kernel that also returns its log-sum-exp (_lse_attention); RuntimeError where absent
   masked(...)      _masked_attention, the additive-mask form for devices without that kernel
+  biased(...)      _biased_attention: every key with its bias in one call, or None where the model's attention
+                   has no fast form for that (SwarmUI-SnapRef's addition)
 
 Each row class (rows that read the same pictures with the same biases) is computed once:
   nothing to read            -> plain attention over the target keys
@@ -45,7 +47,7 @@ def make_classes(planned, spans, firsts, batch: int, device) -> list:
             for rows, groups in planned]
 
 
-def read(q, k_t, v_t, kv_ref, classes, block: int, *, plain, project, lse, masked, scope=None):
+def read(q, k_t, v_t, kv_ref, classes, block: int, *, plain, project, lse, masked, scope=None, biased=None):
     """q, k_t, v_t [B, S, H, D]; kv_ref = (k, v) [1, N, H, D] of every picture -> the block's attention output.
 
     scope(reading) -> context manager, entered around every class that is computed on its own rows only: plain and
@@ -54,10 +56,10 @@ def read(q, k_t, v_t, kv_ref, classes, block: int, *, plain, project, lse, maske
     out = None
     for c in classes:
         if c.rows is None:
-            return _read_rows(q, k_t, v_t, kv_ref, [g for g in c.groups if block >= g.first], plain, project, lse, masked)
+            return _read_rows(q, k_t, v_t, kv_ref, [g for g in c.groups if block >= g.first], plain, project, lse, masked, biased)
         qs, ks, vs = (t.index_select(0, c.rows) for t in (q, k_t, v_t))
         with (scope(bool(c.groups)) if scope is not None else nullcontext()):
-            res = _read_rows(qs, ks, vs, kv_ref, [g for g in c.groups if block >= g.first], plain, project, lse, masked)
+            res = _read_rows(qs, ks, vs, kv_ref, [g for g in c.groups if block >= g.first], plain, project, lse, masked, biased)
         if out is None:
             out = res.new_empty(q.shape[0], *res.shape[1:])
         out.index_copy_(0, c.rows, res)
@@ -74,7 +76,7 @@ def _lse_shared(q, kr, vr, lse):
     return o.reshape(H, n, S, D).transpose(0, 1), l.reshape(H, n, S, 1).transpose(0, 1)
 
 
-def _read_rows(q, k_t, v_t, kv_ref, groups, plain, project, lse, masked):
+def _read_rows(q, k_t, v_t, kv_ref, groups, plain, project, lse, masked, one_call=None):
     if not groups:
         return plain(q, k_t, v_t)
     n, S = q.shape[:2]
@@ -83,6 +85,12 @@ def _read_rows(q, k_t, v_t, kv_ref, groups, plain, project, lse, masked):
     def span(t, g):
         return t[:, g.a:g.b].expand(n, -1, -1, -1).to(q.dtype)
 
+    if one_call is not None and any(g.bias != 0.0 for g in groups):
+        keys = tuple(torch.cat([t[:, g.a:g.b] for g in groups], dim=1) if len(groups) > 1 else t[:, groups[0].a:groups[0].b]
+                     for t in (k_r, v_r))
+        out = one_call(q, k_t, v_t, keys, [g.b - g.a for g in groups], [g.bias for g in groups])
+        if out is not None:
+            return project(out)
     biased = [g for g in groups if g.bias != 0.0]
     joined = [g for g in groups if g.bias == 0.0]   # read together with the target keys
     k0 = torch.cat([span(k_r, g) for g in joined] + [k_t], dim=1) if joined else k_t

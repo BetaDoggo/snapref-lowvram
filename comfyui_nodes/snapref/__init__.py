@@ -5,7 +5,14 @@ Modified for SwarmUI-SnapRef:
     up to five references can be connected, as the simple node allows with its picture slots.
   * Low VRAM: while ComfyUI streams the model's weights to the GPU one module at a time (--novram, --lowvram, a
     model too large for the card), this node streams too (_streaming): its LoRA weights and the references' K/V
-    stay on the CPU, and each block's share is copied up when the block runs. Nothing changes otherwise.
+    stay on the CPU, and each block's share is copied up when the block runs. Under ComfyUI's dynamic VRAM (its
+    default now), which never marks a model that way, the K/V alone wait on the CPU when they are over a quarter of the
+    VRAM and don't fit beside the model.
+  * The K/V keep their CPU copy once it is made, so parking them after a run is free from the second run on.
+  * Strength, weights and Fidelity keep the attention ComfyUI was told to use (_biased_attention): with Comfy
+    Kitchen's int8 attention the biases go in as a key mask, in one call; with Sage Attention the groups are merged
+    from its own log-sum-exp. Upstream leaves the chosen attention as soon as one of them isn't 1.
+  * Anima-3.8B (52 blocks) is recognised (_adapter_block_map), as in upstream's open pull request 15.
 Otherwise unchanged from ArcAnima/SnapRef, comfyui_nodes/snapref at commit 9a4dbf2.
 
 The reference runs once per sampling run through its own stream (sigma 0, its own LoRA, RoPE frame t = ref_t,
@@ -159,6 +166,7 @@ def _drop_reference_caches() -> None:
     for ad in _adapters.values():
         ad._cast.clear()
         ad.cache.clear()
+        ad.host.clear()
 
 
 def _has_gpu_caches() -> bool:
@@ -259,19 +267,44 @@ def _make_room(dm, device, nbytes: int) -> None:
         logging.debug("[SnapRef] make_room skipped: %s", e)
 
 
-def _streaming(dm) -> bool:
-    """Whether ComfyUI streams this model's weights to the device one module at a time: --novram, --lowvram, or a
-    model too large for the device. ComfyUI marks that on the model (model_lowvram) when it loads it. The node then
-    streams too: ComfyUI has counted on nearly all of the device for the module that runs next, so the LoRA weights
-    and the references' keys and values stay on the CPU, and each block's share is copied when it runs."""
+def _streaming(dm, x=None, kv_bytes: int = 0) -> str:
+    """What stays on the CPU, each block's share copied when it runs: "" nothing, "kv" the references' keys and
+    values, "all" the LoRA weights too.
+
+    all: ComfyUI streams this model's weights to the device one module at a time (--novram, or a model too large for
+    the device without dynamic VRAM). It marks that on the model (model_lowvram) when it loads it, and has then
+    counted on nearly all of the device for the module that runs next.
+    kv: dynamic VRAM. Weights move in and out as they run and nothing is marked, but what this node holds can't be
+    moved out. So K/V that don't fit beside the model and take over a quarter of the device wait on the CPU."""
     try:
         import comfy.model_management as mm
     except ImportError:   # imported outside ComfyUI (tests, tools)
-        return False
+        return ""
     for loaded in mm.current_loaded_models:
-        if _holds_model(loaded, dm):
-            return bool(getattr(loaded.model.model, "model_lowvram", False))
-    return mm.vram_state in (mm.VRAMState.LOW_VRAM, mm.VRAMState.NO_VRAM)
+        if not _holds_model(loaded, dm):
+            continue
+        patcher = loaded.model
+        if getattr(patcher.model, "model_lowvram", False):
+            return "all"
+        if x is None or x.device.type != "cuda" or not getattr(patcher, "is_dynamic", bool)():
+            return ""
+        total = mm.get_total_memory(x.device)
+        fits = patcher.model_size() + patcher.memory_required(list(x.shape)) + kv_bytes <= total
+        return "" if fits or kv_bytes <= total / 4 else "kv"
+    return "all" if mm.vram_state in (mm.VRAMState.LOW_VRAM, mm.VRAMState.NO_VRAM) else ""
+
+
+def _to_host(t):
+    """A copy of t in page-locked memory, which the GPU reads about twice as fast, or in plain memory when there is
+    little of it left."""
+    if t.device.type == "cuda":
+        try:
+            import psutil
+            if psutil.virtual_memory().available > 4 * 2 ** 30:
+                return torch.empty(t.shape, dtype=t.dtype, pin_memory=True).copy_(t)
+        except (ImportError, RuntimeError):
+            pass
+    return t.to("cpu")
 
 
 def _stream_notice(adapter: _Adapter, kv) -> None:
@@ -280,9 +313,8 @@ def _stream_notice(adapter: _Adapter, kv) -> None:
         return
     adapter.stream_notice = True
     size = sum(t.numel() * t.element_size() for item in kv for t in (item or ()))
-    logging.info("[SnapRef] ComfyUI streams this model's weights to the GPU (low VRAM), so SnapRef streams too: the LoRA "
-                 "weights and the keys and values of the reference (%.0f MB) stay on the CPU, and each block's share is "
-                 "copied when it runs", size / 2 ** 20)
+    logging.info("[SnapRef] low VRAM: %sthe keys and values of the reference (%.0f MB) stay on the CPU, and each block's "
+                 "share is copied when it runs", "the LoRA weights and " if adapter.stream_weights else "", size / 2 ** 20)
 
 
 _hook_memory_release()
@@ -290,6 +322,10 @@ _hook_memory_release()
 
 # Anima-2.9B inserts these blocks into the 28-block base, shifting its original layers.
 _INSERTED_29B = frozenset((2, 5, 8, 11, 14, 17, 21, 24, 27, 30, 33, 36))
+_BASE_TO_29B = tuple(i for i in range(40) if i not in _INSERTED_29B)
+# Anima-3.8B inserts twelve more on top of Anima-2.9B's 40 (upstream pull request 15).
+_29B_TO_38B = tuple(i for i in range(52) if i % 4 != 3 or i == 51)
+_BLOCK_MAPS = {(28, 40): _BASE_TO_29B, (40, 52): _29B_TO_38B, (28, 52): tuple(_29B_TO_38B[i] for i in _BASE_TO_29B)}
 
 
 def _adapter_block_map(indices, model) -> tuple[int, ...]:
@@ -299,10 +335,11 @@ def _adapter_block_map(indices, model) -> tuple[int, ...]:
     model_blocks = len(model.blocks)
     if max(indices) + 1 == model_blocks:
         return tuple(range(model_blocks))
-    if isinstance(model, AnimaModel) and model_blocks == 40 and indices == set(range(28)):
-        return tuple(i for i in range(40) if i not in _INSERTED_29B)
+    expanded = _BLOCK_MAPS.get((max(indices) + 1, model_blocks))
+    if isinstance(model, AnimaModel) and expanded is not None and indices == set(range(len(expanded))):
+        return expanded
     raise ValueError(f"Adapter covers {max(indices) + 1} blocks but the model has {model_blocks}. "
-                     "Only native layouts and the 28-to-40-block Anima-2.9B expansion are supported.")
+                     "Only native layouts and the Anima-2.9B (40-block) and Anima-3.8B (52-block) expansions are supported.")
 
 
 # Anima.preprocess_text_embeds(text_embeds, text_ids, t5xxl_weights): ComfyUI 0.14.0 (76a7fa9);
@@ -371,9 +408,10 @@ class _Adapter:
         self.hooked = weakref.WeakSet()   # diffusion models carrying our hooks (id() is reused after unload)
         self.cache: dict = {}   # reference K/V, most recently used last, at most two (a SPEED run uses two target sizes)
         self._cast: dict = {}   # (hooked module, stream or branch, device, dtype) -> (down, up), current sampling run only
-        # Set for a sampling run while ComfyUI streams the model's weights (_streaming): the LoRA copies are then not
-        # kept on the device, and the reference K/V wait on the CPU. stream_notice: the log line was written for this run.
-        self.stream_weights = False
+        self.host: dict = {}   # cache key -> the K/V's CPU copy, kept once made: parking them again costs nothing
+        # Set for a sampling run (_streaming): with stream_weights the LoRA copies are not kept on the device, with
+        # stream_kv the reference K/V wait on the CPU. stream_notice: the log line was written for this run.
+        self.stream_weights = self.stream_kv = False
         self.stream_notice = False
 
     def cast(self, key, w, x):
@@ -400,9 +438,28 @@ class _Adapter:
         """End of a sampling run: drop the device copies of the LoRA weights and park the reference K/V on the CPU,
         so no VRAM outside ComfyUI's model management stays held during VAE decode or in workflows without SnapRef."""
         self._cast.clear()
-        self.stream_weights = self.stream_notice = False
-        for key in self.cache:
-            self.cache[key] = _move_kv(self.cache[key], torch.device("cpu"))
+        self.stream_weights = self.stream_kv = self.stream_notice = False
+        for key in list(self.cache):
+            self.park(key)
+
+    def park(self, key) -> None:
+        """Move one reference's K/V to the CPU. They never change, so a copy made before serves again."""
+        if key not in self.host:
+            self.host[key] = _move_kv(self.cache[key], torch.device("cpu"))
+        self.cache[key] = self.host[key]
+        for old in [k for k in self.host if k not in self.cache]:
+            del self.host[old]
+
+    def activate(self, key, device) -> None:
+        """Make one cached reference the one in use: most recent, and on the device unless its K/V stay on the CPU."""
+        entry = self.cache.pop(key)
+        if entry[0] and next((i for i in entry[0] if i is not None))[0].device.type == "cpu":
+            self.host[key] = entry
+        self.cache[key] = entry if self.stream_kv else _move_kv(entry, device)
+
+    def use_stream(self, mode: str) -> None:
+        """mode: what _streaming says stays on the CPU."""
+        self.stream_weights, self.stream_kv = mode == "all", bool(mode)
 
     def _read_branches(self, path, tensors) -> dict:
         """anima_ref_kv.branch.<branch>.<module>.down / up / alpha -> {branch: {"stream", "modes", "modules":
@@ -541,19 +598,19 @@ class _Adapter:
                 q, k, v = _attn.compute_qkv(x, context, rope_emb=rope_emb, transformer_options=transformer_options)
                 if "record" in state:
                     if _i >= state.get("record_from", 0):
-                        state["record"][_i] = ((k.to("cpu"), v.to("cpu")) if state.get("to_cpu") else (k, v))
+                        state["record"][_i] = ((_to_host(k), _to_host(v)) if state.get("to_cpu") else (k, v))
                 elif state.get("rows") is not None:   # mixed batch: reference only for the rows in state["rows"]
                     ref = _block_kv(state["cache"][_i], q.device)
                     out = _rows_attention(q, k, v, ref, state["sizes"], state["biases"], state["rows"],
                                           state.get("row_biases"), sel=state.get("rows_t"),
-                                          row_biases_t=state.get("row_biases_t"))
+                                          row_biases_t=state.get("row_biases_t"), attn=_attn)
                     if out is not None:
                         return _attn.output_dropout(_attn.output_proj(out))
-                    out = _weighted_attention(q, k, v, ref, state["sizes"], state["biases"])   # no fused kernel
+                    out = _weighted_attention(q, k, v, ref, state["sizes"], state["biases"], attn=_attn)   # no fused kernel
                     return _attn.output_dropout(_attn.output_proj(out))
                 elif any(b != 0.0 for b in state.get("biases", ())):
                     out = _weighted_attention(q, k, v, _block_kv(state["cache"][_i], q.device), state["sizes"],
-                                              state["biases"])
+                                              state["biases"], attn=_attn)
                     return _attn.output_dropout(_attn.output_proj(out))
                 else:
                     k_r, v_r = _block_kv(state["cache"][_i], q.device)
@@ -569,10 +626,68 @@ def _set_attn_state(dm, state) -> None:
         block.self_attn._ref_kv_state = state
 
 
+_SAGE = {"checked": False, "fn": None}
+
+
+def _sage_lse():
+    """Sage Attention's function while ComfyUI runs with --use-sage-attention, else None. Its log-sum-exp is a natural
+    log, as PyTorch's (upstream issue 8)."""
+    if not _SAGE["checked"]:
+        _SAGE["checked"] = True
+        try:
+            import comfy.model_management as mm
+            if mm.sage_attention_enabled():
+                from sageattention import sageattn
+                _SAGE["fn"] = sageattn
+        except (ImportError, AttributeError):
+            pass
+    return _SAGE["fn"]
+
+
+def _key_mask_attention(attn=None):
+    """Comfy Kitchen's int8 attention when that is what the model's self-attention runs (--use-ck-attention, or marked
+    in the checkpoint), else None. It takes a bias per key at almost no cost, so every strength fits in one call. The
+    other backends don't: their mask path is slower than merging the groups."""
+    try:
+        import comfy.ldm.modules.attention as attention
+        int8 = attention.attention_comfy_kitchen_int8
+        preferred = getattr(getattr(attn, "comfy_attention", None), "function", None)
+        return int8 if (preferred or attention.optimized_attention) is int8 else None
+    except (ImportError, AttributeError):
+        return None
+
+
+def _biased_attention(q, k_t, v_t, kv_ref, sizes, biases, row_biases=None, attn=None):
+    """softmax over [K_ref_i + b_i + b_row; K_t] as one call with a key mask, where the model's attention takes one
+    (_key_mask_attention); None where it doesn't. Every row of q reads the reference. Returns [B, S, H * D]."""
+    run = _key_mask_attention(attn)
+    if run is None or q.dtype not in (torch.float16, torch.bfloat16):
+        return None
+    B, S, H, D = q.shape
+    k = torch.cat([kv_ref[0].expand(B, -1, -1, -1).to(q.dtype), k_t], dim=1).transpose(1, 2)
+    v = torch.cat([kv_ref[1].expand(B, -1, -1, -1).to(q.dtype), v_t], dim=1).transpose(1, 2)
+    mask = q.new_zeros(1 if row_biases is None else B, 1, 1, k.shape[2])
+    start = 0
+    for size, bias in zip(sizes, biases):
+        for r in range(mask.shape[0]):
+            mask[r, ..., start:start + size] = bias + (0.0 if row_biases is None else row_biases[r])
+        start += size
+    return run(q.transpose(1, 2), k, v, H, mask=mask, skip_reshape=True)
+
+
 def _lse_attention(q, k, v):
     """Fused attention with its log-sum-exp. q, k, v [B, H, S, D] -> out [B, H, S, D] (float32), lse [B, H, S, 1]."""
     if not (q.is_cuda and q.dtype in (torch.float16, torch.bfloat16)):
         raise RuntimeError("no fused kernel")
+    sage = _sage_lse()
+    if sage is not None:
+        try:
+            out, lse = sage(q, k, v, tensor_layout="HND", return_lse=True)
+            return out.float(), lse.float().reshape(*q.shape[:3], 1)
+        except Exception as e:   # an older Sage, or one without kernels for this GPU: PyTorch's from here on
+            _SAGE.update(checked=True, fn=None)
+            logging.warning("[SnapRef] Sage Attention can't return its log-sum-exp (%s); strength and fidelity use "
+                            "PyTorch's attention", e)
     try:
         out, lse = torch.ops.aten._scaled_dot_product_flash_attention(q, k, v, 0.0, False, False)[:2]
     except (RuntimeError, AttributeError):
@@ -592,11 +707,15 @@ def _lse_shared(q, kr, vr, lse_fn=None):
     return o.reshape(H, n, S, D).transpose(0, 1), l.reshape(H, n, S, 1).transpose(0, 1)
 
 
-def _weighted_attention(q, k_t, v_t, kv_ref, sizes, biases):
+def _weighted_attention(q, k_t, v_t, kv_ref, sizes, biases, attn=None):
     """softmax over [K_ref_1 + b_1; ...; K_ref_n + b_n; K_t] without materialising a mask: the target keys plus the
     references with b = 0 form one group, every other reference its own group; each group goes through the fused
     kernel, then the groups are merged by their log-sum-exp. q, k_t, v_t [B, S, H, D]; kv_ref the concatenated
-    reference (k, v) [1, sum(sizes), H, D]. Returns [B, S, H * D]."""
+    reference (k, v) [1, sum(sizes), H, D]. attn: the module whose attention this is, for _biased_attention.
+    Returns [B, S, H * D]."""
+    out = _biased_attention(q, k_t, v_t, kv_ref, sizes, biases, attn=attn)
+    if out is not None:
+        return out
     k_r, v_r = kv_ref
     B, S, H, D = q.shape
     starts = [sum(sizes[:i]) for i in range(len(sizes))]
@@ -626,12 +745,16 @@ def _weighted_attention(q, k_t, v_t, kv_ref, sizes, biases):
     return out.transpose(1, 2).reshape(B, S, H * D)
 
 
-def _rows_attention(q, k_t, v_t, kv_ref, sizes, biases, rows, row_biases=None, sel=None, row_biases_t=None):
+def _rows_attention(q, k_t, v_t, kv_ref, sizes, biases, rows, row_biases=None, sel=None, row_biases_t=None, attn=None):
     """One call for a batch where only some rows read the reference (cond reads it, uncond does not): plain
     attention over the target keys for every row, plus the reference groups merged by log-sum-exp into the rows
     that read them. Rows without the reference get exactly the plain attention. row_biases: optional extra log bias
     per selected row, added to every reference group of that row (Fidelity: uncond rows at log(1 - f))."""
     B, S, H, D = q.shape
+    if list(rows) == list(range(B)):   # every row reads: one call where the model's attention takes a bias per key
+        out = _biased_attention(q, k_t, v_t, kv_ref, sizes, biases, row_biases, attn)
+        if out is not None:
+            return out
     qh, kt, vt = q.transpose(1, 2), k_t.transpose(1, 2), v_t.transpose(1, 2)
     try:
         out_t, lse_t = _lse_attention(qh, kt, vt)
@@ -738,8 +861,8 @@ def _encode_reference(adapter: _Adapter, dm, ref, context, target_hw, mode: str,
     if adapter.mode_embed is not None and row in adapter.modes:
         t_emb = t_emb + adapter.mode_embed[adapter.modes.index(row)].to(t_emb)[None, None, :]
     record = [None] * len(dm.blocks)
-    # to_cpu (ComfyUI streams the model): each block's K/V leave the device as they are made
-    _set_attn_state(dm, {"record": record, "record_from": record_from, "to_cpu": adapter.stream_weights})
+    # to_cpu (low VRAM): each block's K/V leave the device as they are made
+    _set_attn_state(dm, {"record": record, "record_from": record_from, "to_cpu": adapter.stream_kv})
     _STATE.update(_IDLE, adapter=adapter, stream="ref", branches=adapter.branches_for(mode))   # () for cs / char
     try:
         # as MiniTrainDIT.forward: fp32 residual stream under fp16 compute (fp16 overflows -> NaN K/V -> black image)
@@ -775,6 +898,8 @@ def _move_kv(entry, device):
     first = next((item for item in kv if item is not None), None)
     if first is None or first[0].device == device:
         return entry
+    if torch.device(device).type == "cpu":
+        return [None if item is None else (_to_host(item[0]), _to_host(item[1])) for item in kv], sizes
     nb = torch.device(device).type == "cuda"
     return [None if item is None else (item[0].to(device, non_blocking=nb), item[1].to(device, non_blocking=nb))
             for item in kv], sizes
@@ -786,7 +911,8 @@ def _block_kv(kv, device):
     is read in, in Mix) stays None."""
     if kv is None or kv[0].device == device:
         return kv
-    return kv[0].to(device), kv[1].to(device)
+    nb = torch.device(device).type == "cuda"
+    return kv[0].to(device, non_blocking=nb), kv[1].to(device, non_blocking=nb)
 
 
 def _model_token(dm) -> str:
@@ -822,19 +948,17 @@ def _make_wrapper(adapter: _Adapter, ref_latents: list, ref_cond, mode: str, in_
         adapter.install(dm)
         options = kwargs.get("transformer_options", {})
         with _in_use():
-            # ComfyUI streams the model's weights (--novram, --lowvram, a model too large for the device): then
-            # nothing of this node stays on the GPU between two blocks (see _streaming)
-            stream = _streaming(dm)
-            adapter.stream_weights = stream
+            stream = _streaming(dm, x, _estimate_kv_bytes(dm, ref_latents, x.dtype))   # low VRAM: see _streaming
+            adapter.use_stream(stream)
             key = (digest, _model_token(dm), tuple(x.shape[-2:]), x.dtype, x.device)
             store = adapter.cache   # ~0.9 GB of K/V per 1 MP reference (bf16); only the set in use stays on the GPU
             for other in [k for k in store if k != key]:
                 if other[1] != key[1]:   # a replaced model: its K/V are never read again
                     del store[other]
                 else:
-                    store[other] = _move_kv(store[other], torch.device("cpu"))
+                    adapter.park(other)
             if key in store:
-                store[key] = _move_kv(store.pop(key), torch.device("cpu") if stream else x.device)
+                adapter.activate(key, x.device)
             else:
                 if not stream:   # streamed K/V take no room on the device between two blocks
                     _make_room(dm, x.device, _estimate_kv_bytes(dm, ref_latents, x.dtype))

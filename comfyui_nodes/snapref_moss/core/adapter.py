@@ -121,7 +121,7 @@ class Adapter:
         # another one when the file changes (id() would be reused after unload)
         stat = os.stat(path)
         self.token = hashlib.sha1(f"{os.path.realpath(path)}|{stat.st_mtime_ns}|{stat.st_size}".encode()).hexdigest()
-        self._device = None                # (device str, dtype, read Bank, draw Bank, role on the device)
+        self._device = None                # (key, draw Bank, role on the device)
         self.character = None
         self.character_only = False
         self.multi = None
@@ -173,20 +173,24 @@ class Adapter:
         if self.role is not None and self.role.numel() != self.dim:
             raise AdapterError(f"{self.name}: role has {self.role.numel()} entries, expected {self.dim}")
 
+    def read_on(self, device, dtype, stream: bool = False):
+        """The reading side's Bank, for encoding references. Not kept: it is most of the adapter, and nothing reads it
+        once the keys and values are there."""
+        return L.Bank(self.read, self.layers, L.READ_TARGETS, self.scale, device, dtype, stream)
+
     def on(self, device, dtype, stream: bool = False):
-        """(read Bank, draw Bank, role or None) on the device, in the dtype the model computes in. One copy is kept.
-        With stream the banks hold nothing on the device: a layer's matrices are copied when that layer runs, as ComfyUI
-        streams the model's own weights when VRAM is short, so they serve every dtype and only the role has a device."""
+        """(draw Bank, role or None) on the device. One copy is kept. With stream the bank holds nothing on the device:
+        a layer's matrices are copied when that layer runs, as ComfyUI streams the model's own weights when VRAM is
+        short, so it serves every dtype and only the role has a device."""
         key = (str(device), "stream") if stream else (str(device), dtype)
         d = self._device
         if d is None or d[0] != key:
             self._device = None        # drop the old copy before the new one is allocated
             d = (key,
-                 L.Bank(self.read, self.layers, L.READ_TARGETS, self.scale, device, dtype, stream),
                  L.Bank(self.draw, self.layers, L.DRAW_TARGETS, self.scale, device, dtype, stream),
                  None if self.role is None else self.role.to(device))
             self._device = d
-        return d[1], d[2], d[3]
+        return d[1], d[2]
 
     def release(self) -> None:
         """drop the copy on the compute device (the file's tensors stay in RAM)"""
@@ -201,7 +205,13 @@ class Adapter:
         d = self._device
         if d is None or d[0][1] == "stream":
             return 0                 # streamed banks keep their matrices on the CPU
-        return d[1].nbytes + d[2].nbytes
+        return d[1].nbytes
+
+
+def any_on_device() -> bool:
+    """whether some adapter keeps a copy on a compute device"""
+    with _lock:
+        return any(a.device_bytes > 0 for ad in _loaded.values() for a in (ad, ad.character, ad.multi) if a is not None)
 
 
 def load(path: str) -> Adapter:

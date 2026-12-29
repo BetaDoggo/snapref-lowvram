@@ -1,5 +1,4 @@
-"""Attention pieces of the TA read (PyTorch's own scaled_dot_product_attention only) and the RoPE rotation of the
-cached reference keys.
+"""Attention pieces of the TA read and the RoPE rotation of the cached reference keys.
 
 Shapes: q (B, H, Lq, D), k and v (B, H, Lk, D).
 
@@ -39,6 +38,24 @@ def read_additive(q_t, k_r, v_r, lam: torch.Tensor, bias: Optional[torch.Tensor]
         m = bias.to(device=q_t.device, dtype=q_t.dtype).reshape(1, 1, 1, -1)
         r = F.scaled_dot_product_attention(q_t, k_r, v_r, attn_mask=m)
     return r * lam.reshape(1, -1, 1, 1).to(r.dtype)
+
+
+def read_rows(q_t, k_r, v_r, scale: torch.Tensor, bias: Optional[torch.Tensor] = None, kernel=None) -> torch.Tensor:
+    """read_additive for n reading rows that share one set of reference keys and values (upstream pull request 11).
+
+    q_t (n, H, L, D); k_r, v_r (1, H, R, D). The rows are folded into the query length, (1, H, n*L, D): every query
+    attends on its own, so this is the same softmax, and the references are never copied once per row. scale (n, H):
+    lam times the row's share. bias: None or (1, 1, 1, R). kernel: the model's own attention backend when it takes a
+    bias per key (runtime.key_mask_attention), else None for PyTorch's."""
+    n, H, L, D = q_t.shape
+    q = q_t if n == 1 else q_t.transpose(0, 1).reshape(1, H, n * L, D)
+    if kernel is None:
+        r = F.scaled_dot_product_attention(q, k_r, v_r, attn_mask=bias)
+    else:
+        r = kernel(q, k_r, v_r, H, mask=bias, skip_reshape=True, skip_output_reshape=True)
+    if n > 1:
+        r = r.reshape(H, n, L, D).transpose(0, 1)
+    return r * scale.reshape(n, H, 1, 1).to(r.dtype)
 
 
 def pair_frequencies(axes_dim: Sequence[int], theta: float = 10000.0):

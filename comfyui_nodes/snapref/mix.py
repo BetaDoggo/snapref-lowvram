@@ -57,12 +57,13 @@ def make_engine(core, rules, attention):
                 if state is None:
                     return _prev(x, context, rope_emb=rope_emb, transformer_options=transformer_options)
                 q, k, v = _attn.compute_qkv(x, context, rope_emb=rope_emb, transformer_options=transformer_options)
-                # while ComfyUI streams the model the K/V wait on the CPU: this block's share comes up here
+                # with low VRAM the K/V wait on the CPU: this block's share comes up here
                 return attention.read(
                     q, k, v, core._block_kv(state.kv[_i], q.device), state.classes, _i,
                     plain=lambda a, b, c: _attn.compute_attention(a, b, c, transformer_options=transformer_options),
                     project=lambda out: _attn.output_dropout(_attn.output_proj(out)),
-                    lse=core._lse_attention, masked=core._masked_attention, scope=class_scope)
+                    lse=core._lse_attention, masked=core._masked_attention, scope=class_scope,
+                    biased=lambda a, b, c, kv, sizes, biases: core._biased_attention(a, b, c, kv, sizes, biases, attn=_attn))
             attn.forward = forward
 
     def set_read(dm, state) -> None:
@@ -118,9 +119,9 @@ def make_engine(core, rules, attention):
                 if other[1] != key[1]:   # a replaced model: its K/V are never read again
                     del store[other]
                 else:
-                    store[other] = core._move_kv(store[other], torch.device("cpu"))
+                    ad.park(other)
             if key in store:
-                store[key] = core._move_kv(store.pop(key), torch.device("cpu") if stream else x.device)
+                ad.activate(key, x.device)
             else:
                 store[key] = encode(dm, x, stream)
                 while len(store) > 2:
@@ -133,8 +134,8 @@ def make_engine(core, rules, attention):
             install(dm)
             options = kwargs.get("transformer_options", {})
             with core._in_use():
-                stream = core._streaming(dm)   # ComfyUI streams the model: this node streams too (core._streaming)
-                ad.stream_weights = stream
+                stream = core._streaming(dm, x, core._estimate_kv_bytes(dm, latents, x.dtype))   # low VRAM
+                ad.use_stream(stream)
                 kv, spans = cached(dm, x, stream)
                 if stream:
                     core._stream_notice(ad, kv)

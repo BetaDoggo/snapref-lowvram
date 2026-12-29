@@ -68,6 +68,12 @@ def add_delta(out: torch.Tensor, x: torch.Tensor, lora: Optional[Delta], rows=No
     return out
 
 
+def stored_dtype(device, dtype) -> torch.dtype:
+    """What this node keeps on the device for a model that computes in dtype. ComfyUI computes MOSS-Image in float32 on
+    a GPU without bf16, where float32 copies would take twice the room of the bf16 the adapter was trained in."""
+    return torch.bfloat16 if dtype == torch.float32 and torch.device(device).type == "cuda" else dtype
+
+
 class Bank:
     """The increments of one side (reading or drawing) for every layer, on one device: either one copy in the compute
     dtype, or (stream) as stored on the CPU, each layer's copied at use."""
@@ -83,7 +89,8 @@ class Bank:
                 if stream:
                     d[t] = Delta(A, B, scale, stream=True)
                 else:
-                    d[t] = Delta(A.to(device=device, dtype=dtype), B.to(device=device, dtype=dtype), scale)
+                    keep = stored_dtype(device, dtype)     # Delta casts to the compute dtype at use
+                    d[t] = Delta(A.to(device=device, dtype=keep), B.to(device=device, dtype=keep), scale)
             self.layers.append(d)
 
     def layer(self, i: int) -> Dict[str, Delta]:
