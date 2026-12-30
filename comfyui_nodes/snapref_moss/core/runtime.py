@@ -257,21 +257,26 @@ class RefCache:
                 b.copy_(rb)
         return (k, v) if dtype is None else (k.to(dtype), v.to(dtype))
 
-    def park(self) -> None:
-        """Between two runs: the K/V go to the CPU and leave the device to the VAE. They never change, so the copy is
-        made once. With too little free RAM for it they stay where they are."""
+    def park(self) -> bool:
+        """Return False if the store must discard this entry to free VRAM."""
         if self.stream or self.kv.device.type != "cuda":
-            return
+            return True
         if self.host is None:
             if not _ram_for(self.kv.numel() * self.kv.element_size()):
-                return
+                return False
+            try:
+                host = _host_empty(self.kv.shape, self.kv.dtype)
+            except (MemoryError, RuntimeError) as e:
+                log.warning("[SnapRef Moss] Cannot allocate CPU reference cache: %s", e)
+                return False
             if self._f0 is not None:      # back to f = 0
                 for part, start in zip(self._halves(), self._f0):
                     part.copy_(start)
                 self.f_shift = 0.0
-            self.host = _host_empty(self.kv.shape, self.kv.dtype)
-            self.host.copy_(self.kv)
+            host.copy_(self.kv)
+            self.host = host
         self.kv, self._f0, self.f_shift = self.host, None, 0.0
+        return True
 
     def activate(self, device) -> None:
         if not self.stream and self.kv.device != device:
@@ -309,7 +314,7 @@ def _host_empty(shape, dtype) -> torch.Tensor:
 class Store:
     """The process-wide caches of this node: ONE set of reference K/V, keyed by its content. A second generation with
     the same pictures skips the encoding; other pictures replace the entry, so the memory used does not grow with the
-    number of runs. release() empties it together with the adapters' device copies (ComfyUI unloads its models)."""
+    number of runs. release() also drops the adapters' CPU and device copies."""
 
     def __init__(self):
         self.key, self.cache = None, None
@@ -333,7 +338,10 @@ class Store:
 
     def park(self) -> None:
         for cache in self.caches():
-            cache.park()
+            if not cache.park():
+                # A character/style pair is one entry. Re-encode both next time.
+                self.clear()
+                break
 
     def on_device(self) -> bool:
         from . import adapter as AD
@@ -348,10 +356,16 @@ class Store:
     def clear(self) -> None:
         self.key, self.cache = None, None
 
+    def prepare_adapter(self, path: str) -> None:
+        """Free the previous selection before decoding a new one. A legacy style and its base share the cache."""
+        from . import adapter as AD
+        if not self.busy and not AD.is_loaded(path):
+            self.release()
+
     def release(self) -> None:
         from . import adapter as AD
         self.clear()
-        AD.release_all()
+        AD.unload_all()
 
 
 STORE = Store()
@@ -611,16 +625,6 @@ class _Run:
         return self._rows[key]
 
 
-def _outer(executor, *args, **kwargs):
-    """Around one sampling run: afterwards nothing of this node is left on the device."""
-    from . import adapter as AD
-    try:
-        return executor(*args, **kwargs)
-    finally:
-        STORE.park()
-        AD.release_all()
-
-
 class Reference:
     """One prepared reference: its latent in model space (1, C, h, w) on the CPU, the indices of the tokens whose
     keys are read (None = all) and its weight against the other references."""
@@ -848,6 +852,16 @@ class Reader:
         return cache
 
     # -- ComfyUI hooks
+    def outer(self, executor, *args, **kwargs):
+        """ComfyUI can reuse a cached MODEL without running the node again."""
+        from . import adapter as AD
+        try:
+            STORE.prepare_adapter((self.style_reader or self).adapter_path)
+            return executor(*args, **kwargs)
+        finally:
+            AD.release_all()
+            STORE.park()
+
     def wrapper(self, executor, x, timestep, context, transformer_options={}, **kwargs):
         st = self.stats
         st["calls"] += 1
@@ -908,7 +922,7 @@ class Reader:
         w = m.wrappers[WRAPPER_TYPE]
         m.wrappers[WRAPPER_TYPE] = {WRAPPER_KEY: w.pop(WRAPPER_KEY), **w}
         m.remove_wrappers_with_key(OUTER_TYPE, WRAPPER_KEY)
-        m.add_wrapper_with_key(OUTER_TYPE, WRAPPER_KEY, _outer)
+        m.add_wrapper_with_key(OUTER_TYPE, WRAPPER_KEY, self.outer)
         return m
 
     def direct_options(self, cond_or_uncond=(0,), extra: Optional[dict] = None) -> dict:

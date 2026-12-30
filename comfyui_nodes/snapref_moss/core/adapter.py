@@ -29,7 +29,7 @@ from . import lora as L
 FORMATS = ("snapref-moss-train/1", "snapref-moss/1")
 SCALE_SUFFIX = "_scale"
 MAX_HEADER = 100 * 1024 * 1024
-KEEP_ON_CPU = 2            # adapter files kept in RAM (the most recently used)
+KEEP_ON_CPU = 2            # older style adapters can require a separate character file
 _lock = threading.Lock()
 _loaded: "OrderedDict[tuple, Adapter]" = OrderedDict()
 
@@ -214,10 +214,20 @@ def any_on_device() -> bool:
         return any(a.device_bytes > 0 for ad in _loaded.values() for a in (ad, ad.character, ad.multi) if a is not None)
 
 
+def _file_key(path: str) -> tuple:
+    stat = os.stat(path)
+    return os.path.realpath(path), stat.st_mtime_ns, stat.st_size
+
+
+def is_loaded(path: str) -> bool:
+    key = _file_key(path)
+    with _lock:
+        return key in _loaded
+
+
 def load(path: str) -> Adapter:
     """The shared Adapter of a file; read again when the file changed (size or modification time)."""
-    stat = os.stat(path)
-    key = (os.path.realpath(path), stat.st_mtime_ns, stat.st_size)
+    key = _file_key(path)
     with _lock:
         ad = _loaded.get(key)
         if ad is not None:
@@ -225,10 +235,10 @@ def load(path: str) -> Adapter:
             return ad
         for old in [k for k in _loaded if k[0] == key[0]]:      # the same file, rewritten
             _loaded.pop(old).release()
+        while len(_loaded) >= KEEP_ON_CPU:
+            _loaded.popitem(last=False)[1].release()
         ad = Adapter(path)
         _loaded[key] = ad
-        while len(_loaded) > KEEP_ON_CPU:
-            _loaded.popitem(last=False)[1].release()
         return ad
 
 
@@ -238,3 +248,10 @@ def release_all(except_token: str | None = None) -> None:
         for ad in _loaded.values():
             if ad.token != except_token:
                 ad.release()
+
+
+def unload_all() -> None:
+    """Drop both the device copies and the decoded CPU weights. Readers reload by path."""
+    with _lock:
+        while _loaded:
+            _loaded.popitem()[1].release()

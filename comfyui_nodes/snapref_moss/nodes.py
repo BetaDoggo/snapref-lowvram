@@ -223,7 +223,9 @@ def _apply(model, vae, adapter: str, pictures: list, strength: float, fidelity: 
     if background not in BACKGROUNDS:
         raise RuntimeError(f"SnapRef Moss: background must be one of {', '.join(BACKGROUNDS)}")
     try:
-        ad = AD.load(adapter_path(adapter))
+        path = adapter_path(adapter)
+        RT.STORE.prepare_adapter(path)  # before loading weights or running the VAE
+        ad = AD.load(path)
     except AD.AdapterError as e:
         raise RuntimeError(f"SnapRef Moss: {e}") from e
     dm = model.model.diffusion_model
